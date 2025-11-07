@@ -1,71 +1,143 @@
 cmake_minimum_required(VERSION 3.25)
-project(QSim VERSION 2.0 LANGUAGES CXX)
+project(HayatAI LANGUAGES C CXX)
 
-# C++23 with maximum optimizations
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Export compile commands for IDEs
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-
-# Build type
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Optimization flags
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -mtune=native -flto -ffast-math")
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -funroll-loops -fomit-frame-pointer")
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -funroll-loops -fomit-frame-pointer -DNDEBUG")
 
-# Additional performance flags
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(
-        -Wall -Wextra -Wpedantic
-        -mavx2           # SIMD instructions
-    )
+    add_compile_options(-Wall -Wextra -Wpedantic -mavx2 -mfma)
 endif()
 
-# Find required packages
-find_package(OpenGL REQUIRED)
-find_package(glfw3 3.3 REQUIRED)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc highgui)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(RAYLIB REQUIRED raylib)
 
-# Main DQN executable
-add_executable(qsim_dqn
+# Tetris DQN (2D)
+add_executable(tetris_dqn
     main_dqn.cpp
+    renderer.cpp
 )
 
-target_link_libraries(qsim_dqn PRIVATE
-    OpenGL::GL
-    glfw
-    opencv_core
-    opencv_imgproc
-    opencv_highgui
-    m  # Math library
-    pthread  # Threading
+target_include_directories(tetris_dqn PRIVATE
+    ${RAYLIB_INCLUDE_DIRS}
 )
 
-# Enable interprocedural optimization (LTO)
-set_property(TARGET qsim_dqn PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
-
-# Profile-Guided Optimization (PGO) support
-option(ENABLE_PGO_GENERATE "Generate PGO profile" OFF)
-option(ENABLE_PGO_USE "Use PGO profile" OFF)
-
-if(ENABLE_PGO_GENERATE)
-    target_compile_options(qsim_dqn PRIVATE -fprofile-generate)
-    target_link_options(qsim_dqn PRIVATE -fprofile-generate)
+if(RAYLIB_CFLAGS_OTHER)
+    target_compile_options(tetris_dqn PRIVATE ${RAYLIB_CFLAGS_OTHER})
 endif()
 
-if(ENABLE_PGO_USE)
-    target_compile_options(qsim_dqn PRIVATE -fprofile-use -fprofile-correction)
-    target_link_options(qsim_dqn PRIVATE -fprofile-use)
+target_link_libraries(tetris_dqn PRIVATE
+    ${RAYLIB_LIBRARIES}
+)
+
+if(RAYLIB_LDFLAGS_OTHER)
+    target_link_options(tetris_dqn PRIVATE ${RAYLIB_LDFLAGS_OTHER})
 endif()
 
-# Print build configuration
-message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
-message(STATUS "C++ Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
-message(STATUS "C++ Standard: C++${CMAKE_CXX_STANDARD}")
-message(STATUS "Optimization flags: ${CMAKE_CXX_FLAGS_RELEASE}")
+# Robot Walking DQN (3D)
+add_executable(robot_ai
+    main_robot.cpp
+    robot_renderer.cpp
+)
+
+target_include_directories(robot_ai PRIVATE
+    ${RAYLIB_INCLUDE_DIRS}
+)
+
+if(RAYLIB_CFLAGS_OTHER)
+    target_compile_options(robot_ai PRIVATE ${RAYLIB_CFLAGS_OTHER})
+endif()
+
+target_link_libraries(robot_ai PRIVATE
+    ${RAYLIB_LIBRARIES}
+)
+
+if(RAYLIB_LDFLAGS_OTHER)
+    target_link_options(robot_ai PRIVATE ${RAYLIB_LDFLAGS_OTHER})
+endif()
+
+# Humanoid Walking AI (Unity-Style Editor)
+add_executable(humanoid_ai
+    main_humanoid.cpp
+    editor_renderer.cpp
+    raygui.cpp
+)
+
+target_include_directories(humanoid_ai PRIVATE
+    ${RAYLIB_INCLUDE_DIRS}
+)
+
+if(RAYLIB_CFLAGS_OTHER)
+    target_compile_options(humanoid_ai PRIVATE ${RAYLIB_CFLAGS_OTHER})
+endif()
+
+target_link_libraries(humanoid_ai PRIVATE
+    ${RAYLIB_LIBRARIES}
+)
+
+if(RAYLIB_LDFLAGS_OTHER)
+    target_link_options(humanoid_ai PRIVATE ${RAYLIB_LDFLAGS_OTHER})
+endif()
+
+# Python Bindings (PyBind11 for C++ DQN)
+find_package(Python3 COMPONENTS Interpreter Development)
+if(Python3_FOUND)
+    message(STATUS "Python3 found: ${Python3_EXECUTABLE}")
+    message(STATUS "Python3 include: ${Python3_INCLUDE_DIRS}")
+
+    # Download pybind11 if not available
+    include(FetchContent)
+    FetchContent_Declare(
+        pybind11
+        GIT_REPOSITORY https://github.com/pybind/pybind11.git
+        GIT_TAG v2.11.1
+    )
+    FetchContent_MakeAvailable(pybind11)
+
+    # Build C++ DQN as Python module (Standard DQN)
+    pybind11_add_module(dqn_cpp dqn_pybind.cpp)
+    target_compile_features(dqn_cpp PRIVATE cxx_std_23)
+    target_compile_options(dqn_cpp PRIVATE -O3 -march=native -ffast-math -mavx2 -mfma)
+
+    # Copy to build directory
+    add_custom_command(TARGET dqn_cpp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+            $<TARGET_FILE:dqn_cpp>
+            ${CMAKE_SOURCE_DIR}/dqn_cpp$<TARGET_FILE_SUFFIX:dqn_cpp>
+        COMMENT "Copying dqn_cpp module to source directory"
+    )
+
+    # Build Advanced DQN algorithms as Python module
+    # (Noisy Networks, C51, ICM, etc.)
+    pybind11_add_module(advanced_dqn_cpp advanced_dqn_pybind.cpp)
+    target_compile_features(advanced_dqn_cpp PRIVATE cxx_std_23)
+    target_compile_options(advanced_dqn_cpp PRIVATE -O3 -march=native -ffast-math -mavx2 -mfma)
+
+    # Copy to source directory
+    add_custom_command(TARGET advanced_dqn_cpp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+            $<TARGET_FILE:advanced_dqn_cpp>
+            ${CMAKE_SOURCE_DIR}/advanced_dqn_cpp$<TARGET_FILE_SUFFIX:advanced_dqn_cpp>
+        COMMENT "Copying advanced_dqn_cpp module to source directory"
+    )
+else()
+    message(WARNING "Python3 not found, skipping DQN Python bindings")
+endif()
+
+# Ensure runtime can load the assets for both targets
+add_custom_command(TARGET robot_ai POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_SOURCE_DIR}/buster_drone.glb
+        $<TARGET_FILE_DIR:robot_ai>/buster_drone.glb
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_SOURCE_DIR}/maple_tree.glb
+        $<TARGET_FILE_DIR:robot_ai>/maple_tree.glb
+    COMMENT "Copying GLB assets to build directory"
+)

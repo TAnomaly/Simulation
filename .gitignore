@@ -31,3 +31,27 @@ compile_commands.json
 # Build directories
 build/
 bin/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+
+# Cache files
+.cache/
+
+# Numpy arrays
+*.npy
+
+# Binary model files
+*.bin
+
+# URDF/GLTF models (uncomment if you want to track them)
+# *.urdf
+# *.glb

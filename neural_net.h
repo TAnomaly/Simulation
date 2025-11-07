@@ -256,6 +256,141 @@ public:
   }
 };
 
+// Dueling DQN architecture with separate value and advantage streams
+class DuelingNetwork {
+public:
+  std::vector<DenseLayer> shared_layers;
+  std::vector<DenseLayer> value_stream;
+  std::vector<DenseLayer> advantage_stream;
+  std::vector<float> q_values;
+  std::vector<float> shared_output;
+
+  DuelingNetwork(int input_size, int action_size,
+                 const std::vector<int> &shared_hidden = {256, 256},
+                 const std::vector<int> &stream_hidden = {128}) {
+
+    // Build shared layers
+    int current_size = input_size;
+    for (int hidden_size : shared_hidden) {
+      shared_layers.emplace_back(current_size, hidden_size);
+      current_size = hidden_size;
+    }
+
+    // Build value stream (outputs single value)
+    int value_size = current_size;
+    for (int hidden_size : stream_hidden) {
+      value_stream.emplace_back(value_size, hidden_size);
+      value_size = hidden_size;
+    }
+    value_stream.emplace_back(value_size, 1);  // Single value output
+
+    // Build advantage stream (outputs advantage for each action)
+    int advantage_size = current_size;
+    for (int hidden_size : stream_hidden) {
+      advantage_stream.emplace_back(advantage_size, hidden_size);
+      advantage_size = hidden_size;
+    }
+    advantage_stream.emplace_back(advantage_size, action_size);
+
+    q_values.resize(action_size);
+    shared_output.resize(current_size);
+  }
+
+  [[nodiscard]] inline const float *predict(const float *input) noexcept {
+    // Forward through shared layers
+    const float *current = input;
+    for (size_t i = 0; i < shared_layers.size(); ++i) {
+      current = shared_layers[i].forward(current);
+      shared_layers[i].apply_leaky_relu(0.01f);
+    }
+
+    // Cache shared output for backward pass
+    std::memcpy(shared_output.data(), current,
+                shared_layers.back().output_size * sizeof(float));
+
+    // Forward through value stream
+    const float *value_input = current;
+    for (size_t i = 0; i < value_stream.size(); ++i) {
+      value_input = value_stream[i].forward(value_input);
+      if (i < value_stream.size() - 1) {
+        value_stream[i].apply_leaky_relu(0.01f);
+      }
+    }
+    float value = value_input[0];
+
+    // Forward through advantage stream
+    const float *adv_input = current;
+    for (size_t i = 0; i < advantage_stream.size(); ++i) {
+      adv_input = advantage_stream[i].forward(adv_input);
+      if (i < advantage_stream.size() - 1) {
+        advantage_stream[i].apply_leaky_relu(0.01f);
+      }
+    }
+
+    // Compute mean advantage
+    float mean_adv = 0.0f;
+    int action_size = static_cast<int>(q_values.size());
+    for (int i = 0; i < action_size; ++i) {
+      mean_adv += adv_input[i];
+    }
+    mean_adv /= static_cast<float>(action_size);
+
+    // Combine: Q(s,a) = V(s) + (A(s,a) - mean(A(s,a)))
+    for (int i = 0; i < action_size; ++i) {
+      q_values[i] = value + (adv_input[i] - mean_adv);
+    }
+
+    return q_values.data();
+  }
+
+  inline void copy_from(const DuelingNetwork &other) noexcept {
+    for (size_t i = 0; i < shared_layers.size(); ++i) {
+      shared_layers[i].copy_weights_from(other.shared_layers[i]);
+    }
+    for (size_t i = 0; i < value_stream.size(); ++i) {
+      value_stream[i].copy_weights_from(other.value_stream[i]);
+    }
+    for (size_t i = 0; i < advantage_stream.size(); ++i) {
+      advantage_stream[i].copy_weights_from(other.advantage_stream[i]);
+    }
+  }
+
+  inline void soft_update_from(const DuelingNetwork &other, float tau) noexcept {
+    for (size_t i = 0; i < shared_layers.size(); ++i) {
+      shared_layers[i].soft_update_from(other.shared_layers[i], tau);
+    }
+    for (size_t i = 0; i < value_stream.size(); ++i) {
+      value_stream[i].soft_update_from(other.value_stream[i], tau);
+    }
+    for (size_t i = 0; i < advantage_stream.size(); ++i) {
+      advantage_stream[i].soft_update_from(other.advantage_stream[i], tau);
+    }
+  }
+
+  [[nodiscard]] size_t num_parameters() const noexcept {
+    size_t total = 0;
+    for (const auto &layer : shared_layers) {
+      total += layer.weights.size() + layer.biases.size();
+    }
+    for (const auto &layer : value_stream) {
+      total += layer.weights.size() + layer.biases.size();
+    }
+    for (const auto &layer : advantage_stream) {
+      total += layer.weights.size() + layer.biases.size();
+    }
+    return total;
+  }
+
+  // Get all layers for optimizer
+  std::vector<DenseLayer*> get_all_layers() {
+    std::vector<DenseLayer*> all_layers;
+    for (auto &layer : shared_layers) all_layers.push_back(&layer);
+    for (auto &layer : value_stream) all_layers.push_back(&layer);
+    for (auto &layer : advantage_stream) all_layers.push_back(&layer);
+    return all_layers;
+  }
+};
+
 // Simple gradient descent optimizer
 class SGDOptimizer {
 public:
@@ -296,6 +431,87 @@ public:
         float grad = layer.bias_gradients[i];
         bias_velocity[l][i] = momentum * bias_velocity[l][i] - learning_rate * grad;
         layer.biases[i] += bias_velocity[l][i];
+      }
+
+      // Zero gradients
+      std::fill(layer.weight_gradients.begin(), layer.weight_gradients.end(), 0.0f);
+      std::fill(layer.bias_gradients.begin(), layer.bias_gradients.end(), 0.0f);
+    }
+  }
+};
+
+// Adam optimizer for faster and more stable convergence
+class AdamOptimizer {
+public:
+  float learning_rate;
+  float beta1;
+  float beta2;
+  float epsilon;
+  float weight_decay;
+  int step_count{0};
+
+  std::vector<std::vector<float>> weight_m;  // First moment
+  std::vector<std::vector<float>> weight_v;  // Second moment
+  std::vector<std::vector<float>> bias_m;
+  std::vector<std::vector<float>> bias_v;
+
+  AdamOptimizer(float lr = 0.0003f, float b1 = 0.9f, float b2 = 0.999f,
+                float eps = 1e-8f, float wd = 1e-5f)
+      : learning_rate(lr), beta1(b1), beta2(b2), epsilon(eps),
+        weight_decay(wd) {}
+
+  void initialize(const std::vector<DenseLayer*> &layers) {
+    weight_m.clear();
+    weight_v.clear();
+    bias_m.clear();
+    bias_v.clear();
+    step_count = 0;
+
+    for (const auto *layer : layers) {
+      weight_m.emplace_back(layer->weights.size(), 0.0f);
+      weight_v.emplace_back(layer->weights.size(), 0.0f);
+      bias_m.emplace_back(layer->biases.size(), 0.0f);
+      bias_v.emplace_back(layer->biases.size(), 0.0f);
+    }
+  }
+
+  void step(const std::vector<DenseLayer*> &layers) noexcept {
+    step_count++;
+    float bias_correction1 = 1.0f - std::pow(beta1, step_count);
+    float bias_correction2 = 1.0f - std::pow(beta2, step_count);
+
+    for (size_t l = 0; l < layers.size(); ++l) {
+      auto &layer = *layers[l];
+
+      // Update weights
+      for (size_t i = 0; i < layer.weights.size(); ++i) {
+        float grad = layer.weight_gradients[i] + weight_decay * layer.weights[i];
+
+        // Update biased first moment estimate
+        weight_m[l][i] = beta1 * weight_m[l][i] + (1.0f - beta1) * grad;
+
+        // Update biased second raw moment estimate
+        weight_v[l][i] = beta2 * weight_v[l][i] + (1.0f - beta2) * grad * grad;
+
+        // Compute bias-corrected moments
+        float m_hat = weight_m[l][i] / bias_correction1;
+        float v_hat = weight_v[l][i] / bias_correction2;
+
+        // Update parameters
+        layer.weights[i] -= learning_rate * m_hat / (std::sqrt(v_hat) + epsilon);
+      }
+
+      // Update biases
+      for (size_t i = 0; i < layer.biases.size(); ++i) {
+        float grad = layer.bias_gradients[i];
+
+        bias_m[l][i] = beta1 * bias_m[l][i] + (1.0f - beta1) * grad;
+        bias_v[l][i] = beta2 * bias_v[l][i] + (1.0f - beta2) * grad * grad;
+
+        float m_hat = bias_m[l][i] / bias_correction1;
+        float v_hat = bias_v[l][i] / bias_correction2;
+
+        layer.biases[i] -= learning_rate * m_hat / (std::sqrt(v_hat) + epsilon);
       }
 
       // Zero gradients

@@ -1,213 +1,313 @@
 #pragma once
-#include "maze.h"
 #include "neural_net.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <fstream>
-#include <iostream>
 #include <random>
-#include <tuple>
+#include <deque>
 #include <vector>
 
-// Experience for replay buffer
 struct Experience {
   std::vector<float> state;
-  int action;
-  float reward;
+  int action{0};
+  float reward{0.0f};
   std::vector<float> next_state;
-  bool done;
+  bool done{false};
+  float discount{1.0f};
 
-  Experience(const float *s, int a, float r, const float *ns, bool d, int state_size)
-      : state(s, s + state_size), action(a), reward(r),
-        next_state(ns, ns + state_size), done(d) {}
+  Experience() = default;
+  Experience(const std::vector<float> &s, int a, float r,
+             const std::vector<float> &ns, bool d, float dis)
+      : state(s), action(a), reward(r), next_state(ns), done(d),
+        discount(dis) {}
 };
 
-// Prioritized Experience Replay Buffer
+struct NStepTransition {
+  std::vector<float> state;
+  int action{0};
+  float reward{0.0f};
+  std::vector<float> next_state;
+  bool done{false};
+};
+
+
+
+struct FenwickTree {
+  std::vector<float> tree;
+
+  void init(size_t size) {
+    tree.assign(size + 1, 0.0f);
+  }
+
+  void reset() { std::fill(tree.begin(), tree.end(), 0.0f); }
+
+  static size_t lsb(size_t i) { return i & (~i + 1); }
+
+  void update(size_t index, float delta) {
+    index += 1;
+    while (index < tree.size()) {
+      tree[index] += delta;
+      index += lsb(index);
+    }
+  }
+
+  float prefix_sum(size_t index) const {
+    float result = 0.0f;
+    index += 1;
+    while (index > 0) {
+      result += tree[index];
+      index -= lsb(index);
+    }
+    return result;
+  }
+
+  float total() const {
+    if (tree.size() <= 1)
+      return 0.0f;
+    return prefix_sum(tree.size() - 2);
+  }
+
+  size_t find_prefix(float value) const {
+    if (tree.size() <= 1)
+      return 0;
+    size_t idx = 0;
+    size_t bit = 1u;
+    while (bit < tree.size())
+      bit <<= 1u;
+    for (bit >>= 1u; bit > 0; bit >>= 1u) {
+      size_t next = idx + bit;
+      if (next < tree.size() && value > tree[next]) {
+        value -= tree[next];
+        idx = next;
+      }
+    }
+    return std::min(idx, tree.size() - 2);
+  }
+};
+
 class ReplayBuffer {
 public:
   size_t capacity;
   size_t size{0};
   size_t position{0};
   std::vector<Experience> buffer;
+  std::vector<float> priorities;
+  std::vector<float> priority_pow;
+  FenwickTree tree;
+  float alpha;
+  float epsilon;
+  float max_priority{1.0f};
+  std::mt19937 rng;
 
-  ReplayBuffer(size_t cap) : capacity(cap) { buffer.reserve(cap); }
+  explicit ReplayBuffer(size_t cap, float alpha_ = 0.6f,
+                        float epsilon_ = 0.01f)
+      : capacity(cap), alpha(alpha_), epsilon(epsilon_) {
+    buffer.reserve(capacity);
+    priorities.assign(capacity, epsilon);
+    priority_pow.assign(capacity, std::pow(epsilon, alpha));
+    tree.init(capacity);
+    std::random_device rd;
+    rng.seed(rd());
+  }
 
-  inline void add(const float *state, int action, float reward,
-                  const float *next_state, bool done, int state_size) {
+  inline void add(const std::vector<float> &state, int action, float reward,
+                  const std::vector<float> &next_state, bool done,
+                  float discount) {
     if (buffer.size() < capacity) {
-      buffer.emplace_back(state, action, reward, next_state, done, state_size);
+      buffer.emplace_back(state, action, reward, next_state, done, discount);
       size++;
     } else {
-      buffer[position] = Experience(state, action, reward, next_state, done, state_size);
+      buffer[position] = Experience(state, action, reward, next_state, done,
+                                    discount);
     }
+
+    float priority_base = max_priority;
+    float priority = std::pow(priority_base + epsilon, alpha);
+    float delta = priority - priority_pow[position];
+    priority_pow[position] = priority;
+    priorities[position] = priority_base + epsilon;
+    tree.update(position, delta);
+    if (priorities[position] > max_priority)
+      max_priority = priorities[position];
+
     position = (position + 1) % capacity;
+    if (buffer.size() == capacity)
+      size = capacity;
   }
 
   [[nodiscard]] inline bool can_sample(size_t batch_size) const noexcept {
     return size >= batch_size;
   }
 
-  // Sample random batch
-  [[nodiscard]] std::vector<size_t> sample_indices(size_t batch_size) {
-    std::vector<size_t> indices(batch_size);
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<size_t> dist(0, size - 1);
+  struct Sample {
+    std::vector<size_t> indices;
+    std::vector<float> weights;
+  };
 
-    for (auto &idx : indices) {
-      idx = dist(gen);
+  [[nodiscard]] Sample sample(size_t batch_size, float beta) {
+    Sample result;
+    if (size == 0) {
+      return result;
     }
-    return indices;
+
+    result.indices.resize(batch_size);
+    result.weights.resize(batch_size, 1.0f);
+
+    float total_priority = size > 0 ? tree.prefix_sum(size - 1) : 0.0f;
+    const float min_total = 1e-6f;
+    if (!std::isfinite(total_priority) || total_priority <= min_total) {
+      std::uniform_int_distribution<size_t> dist(0, size - 1);
+      for (auto &idx : result.indices)
+        idx = dist(rng);
+      return result;
+    }
+
+    std::uniform_real_distribution<float> dist(0.0f, total_priority);
+    float max_weight = 0.0f;
+    for (size_t i = 0; i < batch_size; ++i) {
+      float sample_value = dist(rng);
+      size_t idx = tree.find_prefix(sample_value);
+      idx = std::min(idx, size - 1);
+      result.indices[i] = idx;
+
+      float probability = priority_pow[idx] / total_priority;
+      probability = std::max(probability, 1e-6f);
+      float weight = std::pow(probability * static_cast<float>(size), -beta);
+      result.weights[i] = weight;
+      if (weight > max_weight)
+        max_weight = weight;
+    }
+
+    if (max_weight > 0.0f) {
+      for (float &w : result.weights)
+        w /= max_weight;
+    }
+    return result;
+  }
+
+  void update_priorities(const std::vector<size_t> &indices,
+                         const std::vector<float> &td_errors) {
+    for (size_t i = 0; i < indices.size(); ++i) {
+      size_t idx = indices[i];
+      float priority = std::pow(std::fabs(td_errors[i]) + epsilon, alpha);
+      float delta = priority - priority_pow[idx];
+      priority_pow[idx] = priority;
+      priorities[idx] = std::fabs(td_errors[i]) + epsilon;
+      tree.update(idx, delta);
+      if (priorities[idx] > max_priority)
+        max_priority = priorities[idx];
+    }
   }
 
   inline void clear() noexcept {
     buffer.clear();
     size = 0;
     position = 0;
+    max_priority = epsilon;
+    tree.reset();
+    std::fill(priorities.begin(), priorities.end(), epsilon);
+    std::fill(priority_pow.begin(), priority_pow.end(), std::pow(epsilon, alpha));
   }
 };
 
-// DQN Agent with target network and Double DQN
 class DQNAgent {
 public:
   int state_size;
   int action_size;
-  int H, W;
 
-  // Networks
-  NeuralNetwork policy_net;
-  NeuralNetwork target_net;
-  SGDOptimizer optimizer;
+  DuelingNetwork policy_net;
+  DuelingNetwork target_net;
+  AdamOptimizer optimizer;
 
-  // Replay buffer
   ReplayBuffer replay_buffer;
 
-  // Hyperparameters
   static constexpr float gamma = 0.99f;
-  static constexpr float tau = 0.015f; // Soft update rate
+  static constexpr float tau = 0.001f;
   static constexpr float eps_start = 1.0f;
-  static constexpr float eps_end = 0.02f;
+  static constexpr float eps_end = 0.05f;
   static constexpr float eps_decay = 0.9995f;
   static constexpr size_t batch_size = 64;
-  static constexpr size_t buffer_capacity = 50000;
-  static constexpr int target_update_freq = 250; // Hard sync frequency
+  static constexpr size_t buffer_capacity = 100000;
+  static constexpr int target_update_freq = 500;
 
   float epsilon{eps_start};
   int steps{0};
   bool use_double_dqn{true};
+  float beta{0.4f};
+  float beta_increment{1.0e-5f};
 
-  // Buffers for state encoding
-  std::vector<float> state_buffer;
-  std::vector<float> next_state_buffer;
-
-  // Training batch buffers
   std::vector<float> batch_states;
   std::vector<float> batch_next_states;
   std::vector<int> batch_actions;
   std::vector<float> batch_rewards;
   std::vector<bool> batch_dones;
-  std::vector<std::vector<float>> layer_deltas;
+  std::vector<float> batch_weights;
+  std::vector<float> batch_td_errors;
+  std::vector<float> batch_discounts;
+  int n_step{5};
+  std::deque<NStepTransition> n_step_buffer;
 
-  DQNAgent(int h, int w, int actions = 4)
-      : state_size(h * w + 2),
-        action_size(actions),
-        H(h), W(w),
-        policy_net({state_size, 256, 256, 128, actions}),
-        target_net({state_size, 256, 256, 128, actions}),
-        optimizer(0.0004f, 0.9f, 5e-5f),
-        replay_buffer(buffer_capacity) {
+  DQNAgent(int state_dim, int action_dim,
+           const std::vector<int> &shared_hidden = {512, 512, 256},
+           const std::vector<int> &stream_hidden = {256, 128})
+      : state_size(state_dim), action_size(action_dim),
+        policy_net(state_dim, action_dim, shared_hidden, stream_hidden),
+        target_net(state_dim, action_dim, shared_hidden, stream_hidden),
+        optimizer(0.0001f, 0.9f, 0.999f, 1e-8f, 1e-6f),
+        replay_buffer(buffer_capacity, 0.7f, 0.01f) {
 
-    // Resize buffers
-    state_buffer.resize(state_size);
-    next_state_buffer.resize(state_size);
     batch_states.resize(batch_size * state_size);
     batch_next_states.resize(batch_size * state_size);
     batch_actions.resize(batch_size);
     batch_rewards.resize(batch_size);
     batch_dones.resize(batch_size);
+    batch_weights.resize(batch_size, 1.0f);
+    batch_td_errors.resize(batch_size, 0.0f);
+    batch_discounts.resize(batch_size, gamma);
+    n_step_buffer.clear();
 
-    layer_deltas.resize(policy_net.layers.size());
-    for (size_t i = 0; i < layer_deltas.size(); ++i) {
-      layer_deltas[i].assign(policy_net.layers[i].output_size, 0.0f);
-    }
-
-    // Initialize target network with same weights
     target_net.copy_from(policy_net);
-    optimizer.initialize(policy_net);
+    optimizer.initialize(policy_net.get_all_layers());
   }
 
-  // Encode state: maze layout + agent position (one-hot encoding)
-  inline void encode_state(const Maze &mz, int r, int c,
-                           float *output) noexcept {
-    int idx = 0;
-
-    // Encode maze (flattened)
-    for (int i = 0; i < H; ++i) {
-      for (int j = 0; j < W; ++j) {
-        output[idx++] = mz.at(i, j) == 1 ? 1.0f : 0.0f;
-      }
+  [[nodiscard]] int act(const std::vector<float> &state) {
+    if (static_cast<double>(rand()) / RAND_MAX < static_cast<double>(epsilon)) {
+      return rand() % action_size;
     }
-
-    // Encode agent position (normalized)
-    output[idx++] = static_cast<float>(r) / H;
-    output[idx++] = static_cast<float>(c) / W;
-  }
-
-  // Select action using epsilon-greedy
-  [[nodiscard]] inline int act(const Maze &mz, int r, int c) noexcept {
-    if (frand() < epsilon) {
-      return irand(0, action_size - 1);
-    }
-
-    // Encode state and predict Q-values
-    encode_state(mz, r, c, state_buffer.data());
-    const float *q_values = policy_net.predict(state_buffer.data());
-
-    // Find best action
+    const float *q_values = policy_net.predict(state.data());
     return std::distance(q_values,
-                        std::max_element(q_values, q_values + action_size));
+                         std::max_element(q_values, q_values + action_size));
   }
 
-  // Get best action (no exploration) - non-const for simplicity
-  [[nodiscard]] inline int best_action(const Maze &mz, int r, int c) {
-    encode_state(mz, r, c, state_buffer.data());
-    const float *q_values = policy_net.predict(state_buffer.data());
+  [[nodiscard]] int best_action(const std::vector<float> &state) {
+    const float *q_values = policy_net.predict(state.data());
     return std::distance(q_values,
-                        std::max_element(q_values, q_values + action_size));
+                         std::max_element(q_values, q_values + action_size));
   }
 
-  // Get Q-values for visualization
-  [[nodiscard]] inline const float *get_q_values(const Maze &mz, int r, int c) {
-    encode_state(mz, r, c, state_buffer.data());
-    return policy_net.predict(state_buffer.data());
+  inline void remember(const std::vector<float> &state, int action,
+                       float reward, const std::vector<float> &next_state,
+                       bool done) {
+    n_step_buffer.push_back(NStepTransition{state, action, reward, next_state,
+                                            done});
+    if (n_step_buffer.size() >= static_cast<size_t>(n_step))
+      produce_n_step_transition();
+    if (done)
+      flush_n_step_buffer();
   }
 
-  // Get max Q-value for a state
-  [[nodiscard]] inline float max_q(const Maze &mz, int r, int c) {
-    const float *q_vals = get_q_values(mz, r, c);
-    return *std::max_element(q_vals, q_vals + action_size);
-  }
-
-  // Store experience in replay buffer
-  inline void remember(const Maze &mz, int r, int c, int action, float reward,
-                       int nr, int nc, bool done) noexcept {
-    encode_state(mz, r, c, state_buffer.data());
-    encode_state(mz, nr, nc, next_state_buffer.data());
-    replay_buffer.add(state_buffer.data(), action, reward,
-                     next_state_buffer.data(), done, state_size);
-  }
-
-  // Train on a batch from replay buffer
-  inline float train_step() noexcept {
-    if (!replay_buffer.can_sample(batch_size)) {
+  inline float train_step() {
+    if (!replay_buffer.can_sample(batch_size))
       return 0.0f;
-    }
 
-    // Sample batch
-    auto indices = replay_buffer.sample_indices(batch_size);
+    auto sample = replay_buffer.sample(batch_size, beta);
+    if (sample.indices.empty())
+      return 0.0f;
+    const auto &indices = sample.indices;
+    const auto &weights = sample.weights;
 
-    // Prepare batch
     for (size_t i = 0; i < batch_size; ++i) {
       const auto &exp = replay_buffer.buffer[indices[i]];
       std::memcpy(&batch_states[i * state_size], exp.state.data(),
@@ -217,14 +317,20 @@ public:
       batch_actions[i] = exp.action;
       batch_rewards[i] = exp.reward;
       batch_dones[i] = exp.done;
+      batch_weights[i] = weights[i];
+      batch_discounts[i] = exp.discount;
     }
 
-    // Compute TD targets
     float total_loss = 0.0f;
 
+    // Simplified gradient computation for Dueling DQN
     for (size_t i = 0; i < batch_size; ++i) {
-      // Compute target Q-value
+      const float *q_current =
+          policy_net.predict(&batch_states[i * state_size]);
+      float q_value = q_current[batch_actions[i]];
+
       float target = batch_rewards[i];
+      float discount = batch_discounts[i];
       if (!batch_dones[i]) {
         if (use_double_dqn) {
           const float *q_next_policy =
@@ -236,108 +342,104 @@ public:
 
           const float *q_next_target =
               target_net.predict(&batch_next_states[i * state_size]);
-          target += gamma * q_next_target[best_action];
+          target += discount * q_next_target[best_action];
         } else {
           const float *q_next =
               target_net.predict(&batch_next_states[i * state_size]);
           float max_q_next =
               *std::max_element(q_next, q_next + action_size);
-          target += gamma * max_q_next;
+          target += discount * max_q_next;
         }
       }
 
-      // Forward pass for current state (keeps caches for gradients)
-      const float *q_current =
-          policy_net.predict(&batch_states[i * state_size]);
-      float q_value = q_current[batch_actions[i]];
-
-      // TD error and loss
       float td_error = target - q_value;
-      total_loss += td_error * td_error;
+      batch_td_errors[i] = std::fabs(td_error);
+      total_loss += td_error * td_error * batch_weights[i];
 
-      float grad_scale = -2.0f * td_error / static_cast<float>(batch_size);
-      size_t last_layer_index = policy_net.layers.size() - 1;
+      // Compute gradient for Q-value output
+      float grad_scale =
+          -2.0f * td_error * batch_weights[i] / static_cast<float>(batch_size);
 
-      // Prepare delta for output layer
-      auto &output_delta = layer_deltas[last_layer_index];
-      std::fill(output_delta.begin(), output_delta.end(), 0.0f);
+      // Backprop through advantage stream
+      auto &adv_output = policy_net.advantage_stream.back();
       int action = batch_actions[i];
-      output_delta[action] = grad_scale;
 
-      // Accumulate gradients for output layer parameters
-      auto &output_layer = policy_net.layers.back();
-      output_layer.bias_gradients[action] += grad_scale;
-      const float *prev_activation = output_layer.input_cache.data();
-      for (int j = 0; j < output_layer.input_size; ++j) {
-        output_layer.weight_gradients[action * output_layer.input_size + j] +=
-            grad_scale * prev_activation[j];
+      // Gradient for advantage: dL/dA(s,a) = dL/dQ * dQ/dA
+      float mean_factor = 1.0f / static_cast<float>(action_size);
+      for (int a = 0; a < action_size; ++a) {
+        float dQ_dA = (a == action) ? (1.0f - mean_factor) : -mean_factor;
+        adv_output.bias_gradients[a] += grad_scale * dQ_dA;
+
+        const float *prev_activation = adv_output.input_cache.data();
+        for (int j = 0; j < adv_output.input_size; ++j) {
+          adv_output.weight_gradients[a * adv_output.input_size + j] +=
+              grad_scale * dQ_dA * prev_activation[j];
+        }
       }
 
-      // Backpropagate through hidden layers
-      for (int l = static_cast<int>(last_layer_index) - 1; l >= 0; --l) {
-        auto &layer = policy_net.layers[l];
-        auto &next_layer = policy_net.layers[l + 1];
-        auto &delta_curr = layer_deltas[l];
-        auto &delta_next = layer_deltas[l + 1];
-
-        std::fill(delta_curr.begin(), delta_curr.end(), 0.0f);
-
-        for (int neuron = 0; neuron < layer.output_size; ++neuron) {
-          float sum = 0.0f;
-          for (int k = 0; k < next_layer.output_size; ++k) {
-            sum += next_layer.weights[k * next_layer.input_size + neuron] *
-                   delta_next[k];
-          }
-
-          float activation_deriv =
-              layer.output[neuron] > 0.0f ? 1.0f : 0.01f;
-          float grad_hidden = sum * activation_deriv;
-
-          delta_curr[neuron] = grad_hidden;
-          layer.bias_gradients[neuron] += grad_hidden;
-
-          const float *layer_input = layer.input_cache.data();
-          for (int m = 0; m < layer.input_size; ++m) {
-            layer.weight_gradients[neuron * layer.input_size + m] +=
-                grad_hidden * layer_input[m];
-          }
-        }
+      // Gradient for value: dL/dV = dL/dQ * dQ/dV = dL/dQ * 1
+      auto &val_output = policy_net.value_stream.back();
+      val_output.bias_gradients[0] += grad_scale;
+      const float *val_prev = val_output.input_cache.data();
+      for (int j = 0; j < val_output.input_size; ++j) {
+        val_output.weight_gradients[j] += grad_scale * val_prev[j];
       }
     }
 
-    // Update network
-    optimizer.step(policy_net);
+    // Update using Adam optimizer
+    optimizer.step(policy_net.get_all_layers());
 
-    // Target network maintenance (mix of soft & periodic hard sync)
+    replay_buffer.update_priorities(indices, batch_td_errors);
+
     if (steps % target_update_freq == 0) {
       target_net.copy_from(policy_net);
     } else {
       target_net.soft_update_from(policy_net, tau);
     }
 
+    beta = std::min(1.0f, beta + beta_increment);
     steps++;
     return total_loss / static_cast<float>(batch_size);
   }
 
-  // Decay epsilon
   inline void decay_epsilon() noexcept {
     epsilon = std::max(eps_end, epsilon * eps_decay);
   }
 
-  // Save model
+  void flush_n_step_buffer() {
+    while (!n_step_buffer.empty())
+      produce_n_step_transition(true);
+  }
+
   bool save(const char *filename) const {
     std::ofstream out(filename, std::ios::binary);
     if (!out)
       return false;
 
-    // Save metadata
-    out.write(reinterpret_cast<const char *>(&H), sizeof(H));
-    out.write(reinterpret_cast<const char *>(&W), sizeof(W));
+    out.write(reinterpret_cast<const char *>(&state_size), sizeof(state_size));
+    out.write(reinterpret_cast<const char *>(&action_size),
+              sizeof(action_size));
     out.write(reinterpret_cast<const char *>(&epsilon), sizeof(epsilon));
     out.write(reinterpret_cast<const char *>(&steps), sizeof(steps));
 
-    // Save policy network weights
-    for (const auto &layer : policy_net.layers) {
+    // Save shared layers
+    for (const auto &layer : policy_net.shared_layers) {
+      out.write(reinterpret_cast<const char *>(layer.weights.data()),
+                layer.weights.size() * sizeof(float));
+      out.write(reinterpret_cast<const char *>(layer.biases.data()),
+                layer.biases.size() * sizeof(float));
+    }
+
+    // Save value stream
+    for (const auto &layer : policy_net.value_stream) {
+      out.write(reinterpret_cast<const char *>(layer.weights.data()),
+                layer.weights.size() * sizeof(float));
+      out.write(reinterpret_cast<const char *>(layer.biases.data()),
+                layer.biases.size() * sizeof(float));
+    }
+
+    // Save advantage stream
+    for (const auto &layer : policy_net.advantage_stream) {
       out.write(reinterpret_cast<const char *>(layer.weights.data()),
                 layer.weights.size() * sizeof(float));
       out.write(reinterpret_cast<const char *>(layer.biases.data()),
@@ -347,33 +449,88 @@ public:
     return out.good();
   }
 
-  // Load model
   bool load(const char *filename) {
     std::ifstream in(filename, std::ios::binary);
     if (!in)
       return false;
 
-    int h, w;
-    in.read(reinterpret_cast<char *>(&h), sizeof(h));
-    in.read(reinterpret_cast<char *>(&w), sizeof(w));
+    int state_dim = 0;
+    int action_dim = 0;
+    in.read(reinterpret_cast<char *>(&state_dim), sizeof(state_dim));
+    in.read(reinterpret_cast<char *>(&action_dim), sizeof(action_dim));
 
-    if (h != H || w != W)
+    if (state_dim != state_size || action_dim != action_size)
       return false;
 
     in.read(reinterpret_cast<char *>(&epsilon), sizeof(epsilon));
     in.read(reinterpret_cast<char *>(&steps), sizeof(steps));
 
-    // Load policy network weights
-    for (auto &layer : policy_net.layers) {
+    // Load shared layers
+    for (auto &layer : policy_net.shared_layers) {
       in.read(reinterpret_cast<char *>(layer.weights.data()),
               layer.weights.size() * sizeof(float));
       in.read(reinterpret_cast<char *>(layer.biases.data()),
               layer.biases.size() * sizeof(float));
     }
 
-    // Sync target network
+    // Load value stream
+    for (auto &layer : policy_net.value_stream) {
+      in.read(reinterpret_cast<char *>(layer.weights.data()),
+              layer.weights.size() * sizeof(float));
+      in.read(reinterpret_cast<char *>(layer.biases.data()),
+              layer.biases.size() * sizeof(float));
+    }
+
+    // Load advantage stream
+    for (auto &layer : policy_net.advantage_stream) {
+      in.read(reinterpret_cast<char *>(layer.weights.data()),
+              layer.weights.size() * sizeof(float));
+      in.read(reinterpret_cast<char *>(layer.biases.data()),
+              layer.biases.size() * sizeof(float));
+    }
+
     target_net.copy_from(policy_net);
 
     return in.good();
+  }
+
+private:
+  void produce_n_step_transition(bool force = false) {
+    if (n_step_buffer.empty())
+      return;
+
+    size_t available = n_step_buffer.size();
+    if (!force && available < static_cast<size_t>(n_step))
+      return;
+
+    size_t max_steps = std::min(static_cast<size_t>(n_step), available);
+    float discounted = 0.0f;
+    float discount = 1.0f;
+    bool terminal = false;
+    std::vector<float> next_state_multi = n_step_buffer.front().next_state;
+    for (size_t i = 0; i < max_steps; ++i) {
+      const auto &trans = n_step_buffer[i];
+      discounted += trans.reward * discount;
+      discount *= gamma;
+      next_state_multi = trans.next_state;
+      if (trans.done) {
+        terminal = true;
+        break;
+      }
+    }
+
+    float stored_discount = terminal ? 0.0f : discount;
+
+    replay_buffer.add(n_step_buffer.front().state,
+                      n_step_buffer.front().action, discounted,
+                      next_state_multi, terminal, stored_discount);
+
+    if (terminal) {
+      n_step_buffer.clear();
+    } else {
+      n_step_buffer.pop_front();
+      if (force && !n_step_buffer.empty())
+        produce_n_step_transition(true);
+    }
   }
 };
